@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cyenx/vcsstat/internal/model"
 	"github.com/cyenx/vcsstat/internal/timerange"
@@ -13,6 +14,13 @@ import (
 	"github.com/cyenx/vcsstat/internal/vcs/svn"
 )
 
+// ProgressCallback is called to report progress during processing.
+// phase: "clone", "commits", "diff"
+// current: current progress (0 for indeterminate)
+// total: total items (0 for indeterminate)
+// message: status message
+type ProgressCallback func(phase string, current, total int, message string)
+
 // Service orchestrates the statistics collection.
 type Service struct {
 	detector        *vcs.Detector
@@ -20,6 +28,7 @@ type Service struct {
 	timeParser      *timerange.Parser
 	repoConcurrency int
 	diffConcurrency int
+	onProgress      ProgressCallback
 }
 
 // NewService creates a new Service.
@@ -39,6 +48,25 @@ func NewService(runner vcs.Runner, timeParser *timerange.Parser, repoConcurrency
 	}
 }
 
+// SetProgressCallback sets the progress callback function.
+func (s *Service) SetProgressCallback(cb ProgressCallback) {
+	s.onProgress = cb
+}
+
+func (s *Service) reportProgress(phase string, current, total int, message string) {
+	if s.onProgress != nil {
+		s.onProgress(phase, current, total, message)
+	}
+}
+
+// repoCommits holds commits for a single repository.
+type repoCommits struct {
+	repo     model.RepoSpec
+	provider vcs.Provider
+	commits  []model.Commit
+	err      error
+}
+
 // Run executes the statistics collection for multiple repositories.
 func (s *Service) Run(ctx context.Context, input model.BatchInput) (model.BatchResult, error) {
 	// Parse time range
@@ -47,8 +75,14 @@ func (s *Service) Run(ctx context.Context, input model.BatchInput) (model.BatchR
 		return model.BatchResult{}, fmt.Errorf("failed to parse time range: %w", err)
 	}
 
-	// Process repositories with concurrency control
-	results := make([]model.RepoResult, len(input.Repos))
+	query := model.CommitQuery{
+		TimeRange:  tr,
+		Author:     input.Author,
+		DirectOnly: input.DirectOnly,
+	}
+
+	// Phase 1: Fetch commits from all repositories (concurrent)
+	repoData := make([]repoCommits, len(input.Repos))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, s.repoConcurrency)
 
@@ -59,21 +93,75 @@ func (s *Service) Run(ctx context.Context, input model.BatchInput) (model.BatchR
 			sem <- struct{}{}        // Acquire
 			defer func() { <-sem }() // Release
 
-			query := model.CommitQuery{
-				TimeRange:  tr,
-				Author:     input.Author,
-				DirectOnly: input.DirectOnly,
-			}
-			results[idx] = s.processRepo(ctx, r, query)
+			repoData[idx] = s.fetchRepoCommits(ctx, r, query)
 		}(i, repo)
 	}
-
 	wg.Wait()
 
+	// Calculate total commits across all repos
+	var totalCommits int
+	for _, rd := range repoData {
+		if rd.err == nil {
+			totalCommits += len(rd.commits)
+		}
+	}
+
+	// Phase 2: Collect diff stats with unified progress (concurrent across repos)
+	var completed int64
+	s.reportProgress("diff", 0, totalCommits, "")
+
+	results := make([]model.RepoResult, len(input.Repos))
+	var wg2 sync.WaitGroup
+	sem2 := make(chan struct{}, s.repoConcurrency)
+
+	for i, rd := range repoData {
+		// Cleanup Git provider temp dirs (even on error)
+		if gitProvider, ok := rd.provider.(*git.Provider); ok {
+			defer gitProvider.Cleanup()
+		}
+
+		if rd.err != nil {
+			results[i] = model.RepoResult{Repo: rd.repo, Err: rd.err}
+			continue
+		}
+
+		wg2.Add(1)
+		go func(idx int, rd repoCommits) {
+			defer wg2.Done()
+			sem2 <- struct{}{}        // Acquire
+			defer func() { <-sem2 }() // Release
+
+			stats, warnings := s.collectCommitStatsUnified(ctx, rd.provider, rd.repo, rd.commits, totalCommits, &completed)
+
+			// Aggregate stats
+			var totalAdded, totalDeleted int
+			for _, stat := range stats {
+				totalAdded += stat.Added
+				totalDeleted += stat.Deleted
+			}
+
+			results[idx] = model.RepoResult{
+				Repo: rd.repo,
+				Result: model.Result{
+					RepoURL:   rd.repo.Location,
+					Author:    query.Author,
+					TimeRange: query.TimeRange,
+					CommitNum: len(rd.commits),
+					Added:     totalAdded,
+					Deleted:   totalDeleted,
+					Net:       totalAdded - totalDeleted,
+				},
+				Warnings: warnings,
+			}
+		}(i, rd)
+	}
+
+	wg2.Wait()
+	s.reportProgress("done", totalCommits, totalCommits, "")
 	return s.aggregateResults(results, input.Author, tr), nil
 }
 
-func (s *Service) processRepo(ctx context.Context, repo model.RepoSpec, query model.CommitQuery) model.RepoResult {
+func (s *Service) fetchRepoCommits(ctx context.Context, repo model.RepoSpec, query model.CommitQuery) repoCommits {
 	// Detect VCS type if not specified
 	if repo.Kind == model.VCSUnknown || repo.Kind == "" {
 		repo.Kind = s.detector.Detect(repo.Location)
@@ -82,46 +170,22 @@ func (s *Service) processRepo(ctx context.Context, repo model.RepoSpec, query mo
 	// Get provider
 	provider, err := s.getProvider(repo)
 	if err != nil {
-		return model.RepoResult{Repo: repo, Err: err}
+		return repoCommits{repo: repo, err: err}
 	}
 
-	// Cleanup Git provider temp dirs when done
-	if gitProvider, ok := provider.(*git.Provider); ok {
-		defer gitProvider.Cleanup()
-	}
-
-	// List commits
+	// List commits (always return provider for cleanup even on error)
 	commits, err := provider.ListCommits(ctx, repo, query)
 	if err != nil {
-		return model.RepoResult{Repo: repo, Err: err}
+		return repoCommits{repo: repo, provider: provider, err: err}
 	}
 
-	// Get stats for each commit with concurrency control
-	stats, warnings := s.collectCommitStats(ctx, provider, repo, commits)
-
-	// Aggregate stats
-	var totalAdded, totalDeleted int
-	for _, stat := range stats {
-		totalAdded += stat.Added
-		totalDeleted += stat.Deleted
-	}
-
-	result := model.Result{
-		RepoURL:   repo.Location,
-		Author:    query.Author,
-		TimeRange: query.TimeRange,
-		CommitNum: len(commits),
-		Added:     totalAdded,
-		Deleted:   totalDeleted,
-		Net:       totalAdded - totalDeleted,
-	}
-
-	return model.RepoResult{
-		Repo:     repo,
-		Result:   result,
-		Warnings: warnings,
+	return repoCommits{
+		repo:     repo,
+		provider: provider,
+		commits:  commits,
 	}
 }
+
 
 func (s *Service) getProvider(repo model.RepoSpec) (vcs.Provider, error) {
 	switch repo.Kind {
@@ -134,7 +198,7 @@ func (s *Service) getProvider(repo model.RepoSpec) (vcs.Provider, error) {
 	}
 }
 
-func (s *Service) collectCommitStats(ctx context.Context, provider vcs.Provider, repo model.RepoSpec, commits []model.Commit) ([]model.DiffStat, []model.Warning) {
+func (s *Service) collectCommitStatsUnified(ctx context.Context, provider vcs.Provider, repo model.RepoSpec, commits []model.Commit, totalCommits int, completed *int64) ([]model.DiffStat, []model.Warning) {
 	stats := make([]model.DiffStat, len(commits))
 	warnings := make([]model.Warning, 0)
 	var mu sync.Mutex
@@ -153,9 +217,13 @@ func (s *Service) collectCommitStats(ctx context.Context, provider vcs.Provider,
 				mu.Lock()
 				warnings = append(warnings, model.Warning{CommitID: c.ID, Err: err})
 				mu.Unlock()
-				return
+			} else {
+				stats[idx] = stat
 			}
-			stats[idx] = stat
+
+			// Report unified progress
+			current := int(atomic.AddInt64(completed, 1))
+			s.reportProgress("diff", current, totalCommits, "")
 		}(i, commit)
 	}
 
